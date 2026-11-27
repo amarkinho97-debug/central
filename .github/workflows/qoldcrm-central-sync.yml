@@ -1,0 +1,157 @@
+name: QoldCRM -> Central Sync (Fase 1)
+
+on:
+  schedule:
+    # Roda todos os dias as 08:00 BRT (11:00 UTC)
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+    inputs:
+      dispatch_sales_brief:
+        description: "Enviar tambem pedido de resumo comercial ao Negociador Trato (requer chave de IA na Central)"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: qoldcrm-central-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Sincronizar QoldCRM (somente leitura) -> Central API v1
+        env:
+          QOLD_SUPABASE_URL: ${{ vars.QOLD_SUPABASE_URL || 'https://zfxfodlalhcxxqosuakp.supabase.co' }}
+          QOLD_SUPABASE_ANON_KEY: ${{ secrets.QOLD_SUPABASE_ANON_KEY }}
+          QOLD_SERVICE_EMAIL: ${{ secrets.QOLD_SERVICE_EMAIL }}
+          QOLD_SERVICE_PASSWORD: ${{ secrets.QOLD_SERVICE_PASSWORD }}
+          CENTRAL_BASE_URL: ${{ vars.CENTRAL_BASE_URL || 'https://central-rouge-two.vercel.app' }}
+          CENTRAL_API_KEY: ${{ secrets.CENTRAL_API_KEY }}
+          CENTRAL_DISPATCH_SALES_BRIEF: ${{ inputs.dispatch_sales_brief || vars.CENTRAL_DISPATCH_SALES_BRIEF || 'false' }}
+        run: |
+          node --input-type=module << 'EOF'
+          const required = [
+            "QOLD_SUPABASE_ANON_KEY",
+            "QOLD_SERVICE_EMAIL",
+            "QOLD_SERVICE_PASSWORD",
+            "CENTRAL_API_KEY",
+          ];
+          const missing = required.filter((k) => !process.env[k]);
+          if (missing.length > 0) {
+            throw new Error(`Secrets obrigatorios ausentes: ${missing.join(", ")}`);
+          }
+
+          const QOLD_URL = process.env.QOLD_SUPABASE_URL.replace(/\/+$/, "");
+          const QOLD_ANON = process.env.QOLD_SUPABASE_ANON_KEY;
+          const CENTRAL_URL = process.env.CENTRAL_BASE_URL.replace(/\/+$/, "");
+          const CENTRAL_KEY = process.env.CENTRAL_API_KEY;
+          const DISPATCH_BRIEF = String(process.env.CENTRAL_DISPATCH_SALES_BRIEF).toLowerCase() === "true";
+
+          // 1) Autentica usuario ativo no QoldCRM (sem service_role)
+          const authRes = await fetch(`${QOLD_URL}/auth/v1/token?grant_type=password`, {
+            method: "POST",
+            headers: {
+              apikey: QOLD_ANON,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              email: process.env.QOLD_SERVICE_EMAIL,
+              password: process.env.QOLD_SERVICE_PASSWORD,
+            }),
+          });
+          if (!authRes.ok) {
+            throw new Error(`Falha na autenticacao QoldCRM (${authRes.status}): ${(await authRes.text()).slice(0, 200)}`);
+          }
+          const { access_token: jwt } = await authRes.json();
+          if (!jwt) throw new Error("access_token vazio retornado pelo Supabase Auth");
+
+          const qoldHeaders = {
+            apikey: QOLD_ANON,
+            Authorization: `Bearer ${jwt}`,
+            "Content-Type": "application/json",
+          };
+
+          // 2) Verifica readiness v3 da Edge Function (GET somente leitura)
+          const readyRes = await fetch(`${QOLD_URL}/functions/v1/enrich-prospect-contacts`, {
+            method: "GET",
+            headers: qoldHeaders,
+          });
+          if (!readyRes.ok) {
+            throw new Error(`Readiness QoldCRM falhou (${readyRes.status}): ${await readyRes.text()}`);
+          }
+          const readiness = await readyRes.json();
+          console.log("QoldCRM readiness:", JSON.stringify(readiness));
+
+          // 3) Le orcamento diario e prospects ativos (somente leitura; nao aciona fila)
+          const [budgetRes, prospectsRes] = await Promise.all([
+            fetch(`${QOLD_URL}/rest/v1/rpc/daily_prospect_enrichment_budget`, {
+              method: "POST",
+              headers: qoldHeaders,
+              body: "{}",
+            }),
+            fetch(
+              `${QOLD_URL}/rest/v1/prospects?select=id,company_name,status,website,updated_at&status=in.(new,needs_resolution,ready_for_review)&order=updated_at.desc&limit=10`,
+              { method: "GET", headers: qoldHeaders },
+            ),
+          ]);
+          if (!budgetRes.ok) throw new Error(`RPC budget falhou (${budgetRes.status}): ${await budgetRes.text()}`);
+          if (!prospectsRes.ok) throw new Error(`Leitura de prospects falhou (${prospectsRes.status}): ${await prospectsRes.text()}`);
+
+          const budget = await budgetRes.json();
+          const prospects = await prospectsRes.json();
+
+          // 4) Envia metricas do mes para a Central (POST /api/conta/v1/numeros)
+          const now = new Date();
+          const mes = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+          const ateDia = now.getUTCDate();
+
+          const numRes = await fetch(`${CENTRAL_URL}/api/conta/v1/numeros`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${CENTRAL_KEY}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              mes,
+              atendimentos: prospects.length,
+              clientesAtivos: Number(budget.active_queue_count ?? prospects.length),
+              ateDia,
+            }),
+          });
+          if (!numRes.ok) throw new Error(`Central /numeros falhou (${numRes.status}): ${await numRes.text()}`);
+          console.log("Central /numeros:", JSON.stringify(await numRes.json()));
+
+          // 5) Opcional: pede resumo comercial ao Negociador Trato (cai em Decisoes para aprovacao humana)
+          if (DISPATCH_BRIEF && prospects.length > 0) {
+            const lines = prospects.slice(0, 5).map((p, i) =>
+              `${i + 1}. ${p.company_name || p.id} (${p.status || "ativo"}) - ${p.website || "sem site"}`
+            );
+            const pedido = [
+              "Resumo diario do QoldCRM (somente leitura; sem primeiro contato frio no WhatsApp e sem envio automatico).",
+              "Sugira proximas abordagens consultivas para revisao em Decisoes com base nestes prospects:",
+              ...lines,
+            ].join("\n").slice(0, 1950);
+
+            const pedRes = await fetch(`${CENTRAL_URL}/api/conta/v1/pedidos`, {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${CENTRAL_KEY}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ departamento: "vendas", pedido }),
+            });
+            if (!pedRes.ok) throw new Error(`Central /pedidos falhou (${pedRes.status}): ${await pedRes.text()}`);
+            console.log("Central /pedidos:", JSON.stringify(await pedRes.json()));
+          } else {
+            console.log("Pedido comercial opcional desativado (CENTRAL_DISPATCH_SALES_BRIEF=false).");
+          }
+          EOF
