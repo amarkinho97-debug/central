@@ -6,6 +6,17 @@ on:
     - cron: "0 11 * * *"
   workflow_dispatch:
     inputs:
+      run_crawler:
+       description: "Rodar lote controlado do crawler antes do sync"
+       type: boolean
+       required: false
+       default: false
+     batch_size:
+       description: "Quantidade de jobs do crawler neste disparo (1 a 5; padrao 3)"
+       type: string
+       required: false
+       default: "3"
+
       dispatch_sales_brief:
         description: "Enviar tambem pedido de resumo comercial ao Negociador Trato (requer chave de IA na Central)"
         type: boolean
@@ -21,7 +32,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -36,6 +47,8 @@ jobs:
           QOLD_SERVICE_PASSWORD: ${{ secrets.QOLD_SERVICE_PASSWORD }}
           CENTRAL_BASE_URL: ${{ vars.CENTRAL_BASE_URL || 'https://central-rouge-two.vercel.app' }}
           CENTRAL_API_KEY: ${{ secrets.CENTRAL_API_KEY }}
+          ENABLE_DAILY_CRAWLER: ${{ inputs.run_crawler || vars.ENABLE_DAILY_CRAWLER || 'false' }}
+          CRAWLER_BATCH_SIZE: ${{ inputs.batch_size || vars.CRAWLER_BATCH_SIZE || '3' }}
           CENTRAL_DISPATCH_SALES_BRIEF: ${{ inputs.dispatch_sales_brief || vars.CENTRAL_DISPATCH_SALES_BRIEF || 'false' }}
         run: |
           node --input-type=module << 'EOF'
@@ -55,6 +68,8 @@ jobs:
           const CENTRAL_URL = process.env.CENTRAL_BASE_URL.replace(/\/+$/, "");
           const CENTRAL_KEY = process.env.CENTRAL_API_KEY;
           const DISPATCH_BRIEF = String(process.env.CENTRAL_DISPATCH_SALES_BRIEF).toLowerCase() === "true";
+          const RUN_CRAWLER = String(process.env.ENABLE_DAILY_CRAWLER).toLowerCase() === "true";
+          const BATCH_SIZE = Math.max(1, Math.min(5, Number(process.env.CRAWLER_BATCH_SIZE) || 3));
 
           // 1) Autentica usuario ativo no QoldCRM (sem service_role)
           const authRes = await fetch(`${QOLD_URL}/auth/v1/token?grant_type=password`, {
@@ -90,6 +105,15 @@ jobs:
           }
           const readiness = await readyRes.json();
           console.log("QoldCRM readiness:", JSON.stringify(readiness));
+          const queueReadyRes = await fetch(`${QOLD_URL}/functions/v1/process-prospect-enrichment-queue`, { method: "GET", headers: qoldHeaders });
+          if (!queueReadyRes.ok) throw new Error(`Readiness queue QoldCRM falhou (${queueReadyRes.status}): ${await queueReadyRes.text()}`);
+          console.log("QoldCRM queue readiness:", JSON.stringify(await queueReadyRes.json()));
+          if (RUN_CRAWLER) {
+            const crawlRes = await fetch(`${QOLD_URL}/functions/v1/process-prospect-enrichment-queue`, { method: "POST", headers: qoldHeaders, body: JSON.stringify({ batch_size: BATCH_SIZE }) });
+            if (!crawlRes.ok) throw new Error(`Crawler QoldCRM falhou (${crawlRes.status}): ${await crawlRes.text()}`);
+            const crawlData = await crawlRes.json();
+            console.log("Crawler batch:", JSON.stringify({ batch_size: BATCH_SIZE, claimed: crawlData.claimed ?? 0, completed: crawlData.completed ?? 0, requeued: crawlData.requeued ?? 0, failed: crawlData.failed ?? 0, stale: crawlData.stale ?? 0, result: crawlData }));
+            }
 
           // 3) Le orcamento diario e prospects ativos (somente leitura; nao aciona fila)
           const [budgetRes, prospectsRes] = await Promise.all([
