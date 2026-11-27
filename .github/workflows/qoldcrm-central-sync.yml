@@ -11,11 +11,11 @@ on:
        type: boolean
        required: false
        default: false
-     batch_size:
-       description: "Quantidade de jobs do crawler neste disparo (1 a 5; padrao 3)"
-       type: string
-       required: false
-       default: "3"
+      batch_size:
+        description: "Quantidade de jobs do crawler neste disparo (1 a 5; padrao 3)"
+        type: string
+        required: false
+        default: "3"
 
       dispatch_sales_brief:
         description: "Enviar tambem pedido de resumo comercial ao Negociador Trato (requer chave de IA na Central)"
