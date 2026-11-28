@@ -1,0 +1,109 @@
+name: Central Gemini CLI Lab
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Prompt opcional para teste do binario gemini-api"
+        required: false
+        type: string
+        default: "Gere um resumo executivo de teste em portugues (3 topicos curtos) confirmando que o binario gemini-api esta operacional."
+
+permissions: {}
+
+concurrency:
+  group: central-gemini-cli-lab-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gemini-cli-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Instalar binario gemini-api (Linux amd64)
+        run: |
+          set -euo pipefail
+          INSTALL_DIR="${RUNNER_TEMP}/gemini-cli"
+          ARCHIVE_PATH="${RUNNER_TEMP}/gemini-api_Linux_x86_64.tar.gz"
+          DOWNLOAD_URL="https://github.com/google-gemini/gemini-api-cli/releases/latest/download/gemini-api_Linux_x86_64.tar.gz"
+
+          mkdir -p "${INSTALL_DIR}"
+          curl -fsSL --connect-timeout 15 --max-time 60 "${DOWNLOAD_URL}" -o "${ARCHIVE_PATH}"
+          tar -xzf "${ARCHIVE_PATH}" -C "${INSTALL_DIR}"
+          chmod +x "${INSTALL_DIR}/gemini-api"
+          echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+          CLI_VERSION="$("${INSTALL_DIR}/gemini-api" --version | head -n 1 | tr -d '\r')"
+          echo "CLI_VERSION=${CLI_VERSION}" >> "${GITHUB_ENV}"
+          echo "Instalado: ${CLI_VERSION}"
+
+      - name: Validar versao e executar teste na Gemini API
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_PROMPT: ${{ inputs.prompt }}
+        run: |
+          set -euo pipefail
+
+          gemini-api --version
+
+          if [ -z "${GEMINI_API_KEY}" ]; then
+            {
+              echo "## Gemini CLI Lab — Configuracao pendente"
+              echo ""
+              echo "- **CLI:** \`${CLI_VERSION:-desconhecida}\`"
+              echo "- **Erro:** a secret \`GEMINI_API_KEY\` nao esta configurada neste repositorio/ambiente."
+              echo "- **Acao:** configure \`GEMINI_API_KEY\` em *Settings -> Secrets and variables -> Actions* e execute novamente."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "::error::Secret GEMINI_API_KEY nao configurada no repositorio/ambiente."
+            exit 1
+          fi
+
+          PROMPT_TEXT="${INPUT_PROMPT}"
+          if [[ -z "${PROMPT_TEXT//[[:space:]]/}" ]]; then
+            PROMPT_TEXT="Gere um resumo executivo de teste em portugues (3 topicos curtos) confirmando que o binario gemini-api esta operacional."
+          fi
+
+          RESPONSE_FILE="${RUNNER_TEMP}/gemini-response.json"
+          # Usa gemini-3.5-flash-lite (modelo vigente da skill com suporte ao Free Tier) e store=false para teste stateless.
+          if ! printf '%s' "${PROMPT_TEXT}" | timeout 60s gemini-api generate \
+            -m gemini-3.5-flash-lite \
+            --stdin \
+            --no-interactive \
+            --stream=false \
+            --body '{"store":false}' \
+            -o json > "${RESPONSE_FILE}"; then
+            {
+              echo "## Gemini CLI Lab — Falha na chamada"
+              echo ""
+              echo "- **CLI:** \`${CLI_VERSION:-desconhecida}\`"
+              echo "- **Modelo:** \`gemini-3.5-flash-lite\`"
+              echo "- **Status:** falha ao executar \`gemini-api generate\` (verifique cota, rede ou validade da \`GEMINI_API_KEY\`)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 1
+          fi
+
+          STATUS="$(jq -r '.status // "unknown"' "${RESPONSE_FILE}")"
+          RESPONSE_TEXT="$(jq -r '[.steps[]? | select(.type=="model_output") | .content[]? | select(.type=="text") | .text] | join("")' "${RESPONSE_FILE}")"
+          TOTAL_TOKENS="$(jq -r '.usage.total_tokens // "n/d"' "${RESPONSE_FILE}")"
+
+          {
+            echo "## Gemini CLI Lab — Resultado"
+            echo ""
+            echo "- **CLI:** \`${CLI_VERSION:-desconhecida}\`"
+            echo "- **Modelo:** \`gemini-3.5-flash-lite\`"
+            echo "- **Status:** \`${STATUS}\`"
+            echo "- **Total de tokens:** \`${TOTAL_TOKENS}\`"
+            echo ""
+            echo "### Resposta"
+            echo ""
+            if [ -n "${RESPONSE_TEXT}" ]; then
+              printf '%s\n' "${RESPONSE_TEXT}"
+            else
+              echo "_Nenhum texto retornado pela API._"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${STATUS}" != "completed" ] || [ -z "${RESPONSE_TEXT}" ]; then
+            echo "::error::Execucao nao retornou resposta concluida (status=${STATUS})."
+            exit 1
+          fi
