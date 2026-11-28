@@ -7,16 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       run_crawler:
-       description: "Rodar lote controlado do crawler antes do sync"
-       type: boolean
-       required: false
-       default: false
+        description: "Rodar lote controlado do crawler antes do sync"
+        type: boolean
+        required: false
+        default: false
       batch_size:
         description: "Quantidade de jobs do crawler neste disparo (1 a 5; padrao 3)"
         type: string
         required: false
         default: "3"
-
       dispatch_sales_brief:
         description: "Enviar tambem pedido de resumo comercial ao Negociador Trato (requer chave de IA na Central)"
         type: boolean
@@ -67,9 +66,9 @@ jobs:
           const QOLD_ANON = process.env.QOLD_SUPABASE_ANON_KEY;
           const CENTRAL_URL = process.env.CENTRAL_BASE_URL.replace(/\/+$/, "");
           const CENTRAL_KEY = process.env.CENTRAL_API_KEY;
-          const DISPATCH_BRIEF = String(process.env.CENTRAL_DISPATCH_SALES_BRIEF).toLowerCase() === "true";
           const RUN_CRAWLER = String(process.env.ENABLE_DAILY_CRAWLER).toLowerCase() === "true";
           const BATCH_SIZE = Math.max(1, Math.min(5, Number(process.env.CRAWLER_BATCH_SIZE) || 3));
+          const DISPATCH_BRIEF = String(process.env.CENTRAL_DISPATCH_SALES_BRIEF).toLowerCase() === "true";
 
           // 1) Autentica usuario ativo no QoldCRM (sem service_role)
           const authRes = await fetch(`${QOLD_URL}/auth/v1/token?grant_type=password`, {
@@ -95,27 +94,40 @@ jobs:
             "Content-Type": "application/json",
           };
 
-          // 2) Verifica readiness v3 da Edge Function (GET somente leitura)
-          const readyRes = await fetch(`${QOLD_URL}/functions/v1/enrich-prospect-contacts`, {
-            method: "GET",
-            headers: qoldHeaders,
-          });
-          if (!readyRes.ok) {
-            throw new Error(`Readiness QoldCRM falhou (${readyRes.status}): ${await readyRes.text()}`);
-          }
-          const readiness = await readyRes.json();
-          console.log("QoldCRM readiness:", JSON.stringify(readiness));
-          const queueReadyRes = await fetch(`${QOLD_URL}/functions/v1/process-prospect-enrichment-queue`, { method: "GET", headers: qoldHeaders });
-          if (!queueReadyRes.ok) throw new Error(`Readiness queue QoldCRM falhou (${queueReadyRes.status}): ${await queueReadyRes.text()}`);
-          console.log("QoldCRM queue readiness:", JSON.stringify(await queueReadyRes.json()));
-          if (RUN_CRAWLER) {
-            const crawlRes = await fetch(`${QOLD_URL}/functions/v1/process-prospect-enrichment-queue`, { method: "POST", headers: qoldHeaders, body: JSON.stringify({ batch_size: BATCH_SIZE }) });
-            if (!crawlRes.ok) throw new Error(`Crawler QoldCRM falhou (${crawlRes.status}): ${await crawlRes.text()}`);
-            const crawlData = await crawlRes.json();
-            console.log("Crawler batch:", JSON.stringify({ batch_size: BATCH_SIZE, claimed: crawlData.claimed ?? 0, completed: crawlData.completed ?? 0, requeued: crawlData.requeued ?? 0, failed: crawlData.failed ?? 0, stale: crawlData.stale ?? 0, result: crawlData }));
-            }
+          // 2) Readiness v3 das duas Edge Functions
+          const [enrichReadyRes, queueReadyRes] = await Promise.all([
+            fetch(`${QOLD_URL}/functions/v1/enrich-prospect-contacts`, { method: "GET", headers: qoldHeaders }),
+            fetch(`${QOLD_URL}/functions/v1/process-prospect-enrichment-queue`, { method: "GET", headers: qoldHeaders }),
+          ]);
+          if (!enrichReadyRes.ok) throw new Error(`Readiness enrich falhou (${enrichReadyRes.status}): ${await enrichReadyRes.text()}`);
+          if (!queueReadyRes.ok) throw new Error(`Readiness queue falhou (${queueReadyRes.status}): ${await queueReadyRes.text()}`);
+          console.log("QoldCRM readiness:", JSON.stringify(await enrichReadyRes.json()));
 
-          // 3) Le orcamento diario e prospects ativos (somente leitura; nao aciona fila)
+          // 3) Opcional: lote controlado do crawler (protegido por claim_token e cota 10/24h)
+          if (RUN_CRAWLER) {
+            const crawlRes = await fetch(`${QOLD_URL}/functions/v1/process-prospect-enrichment-queue`, {
+              method: "POST",
+              headers: qoldHeaders,
+              body: JSON.stringify({ batch_size: BATCH_SIZE }),
+            });
+            if (!crawlRes.ok) throw new Error(`Crawler lote falhou (${crawlRes.status}): ${await crawlRes.text()}`);
+            const crawlSummary = await crawlRes.json();
+            console.log(
+              "Crawler batch:",
+              JSON.stringify({
+                batch_size: BATCH_SIZE,
+                claimed: crawlSummary.claimed ?? 0,
+                completed: crawlSummary.completed ?? 0,
+                requeued: crawlSummary.requeued ?? 0,
+                failed: crawlSummary.failed ?? 0,
+                stale: crawlSummary.stale ?? 0,
+              }),
+            );
+          } else {
+            console.log("Crawler automatico desativado (ENABLE_DAILY_CRAWLER=false).");
+          }
+
+          // 4) Le orcamento e amostra de prospects ativos (somente leitura)
           const [budgetRes, prospectsRes] = await Promise.all([
             fetch(`${QOLD_URL}/rest/v1/rpc/daily_prospect_enrichment_budget`, {
               method: "POST",
@@ -123,7 +135,7 @@ jobs:
               body: "{}",
             }),
             fetch(
-              `${QOLD_URL}/rest/v1/prospects?select=id,company_name,status,website,updated_at&status=in.(new,needs_resolution,ready_for_review)&order=updated_at.desc&limit=10`,
+              `${QOLD_URL}/rest/v1/prospects?select=id,company_name,status,website,updated_at&status=in.(new,needs_resolution,ready_for_review)&order=updated_at.desc&limit=20`,
               { method: "GET", headers: qoldHeaders },
             ),
           ]);
@@ -133,7 +145,7 @@ jobs:
           const budget = await budgetRes.json();
           const prospects = await prospectsRes.json();
 
-          // 4) Envia metricas do mes para a Central (POST /api/conta/v1/numeros)
+          // 5) Envia metricas do mes para a Central (POST /api/conta/v1/numeros)
           const now = new Date();
           const mes = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
           const ateDia = now.getUTCDate();
@@ -154,16 +166,33 @@ jobs:
           if (!numRes.ok) throw new Error(`Central /numeros falhou (${numRes.status}): ${await numRes.text()}`);
           console.log("Central /numeros:", JSON.stringify(await numRes.json()));
 
-          // 5) Opcional: pede resumo comercial ao Negociador Trato (cai em Decisoes para aprovacao humana)
+          // 6) Pedido diario ao Negociador Trato separando SEM SITE (DM Instagram) vs COM SITE (auditoria)
           if (DISPATCH_BRIEF && prospects.length > 0) {
-            const lines = prospects.slice(0, 5).map((p, i) =>
-              `${i + 1}. ${p.company_name || p.id} (${p.status || "ativo"}) - ${p.website || "sem site"}`
-            );
-            const pedido = [
-              "Resumo diario do QoldCRM (somente leitura; sem primeiro contato frio no WhatsApp e sem envio automatico).",
-              "Sugira proximas abordagens consultivas para revisao em Decisoes com base nestes prospects:",
-              ...lines,
-            ].join("\n").slice(0, 1950);
+            const semSite = prospects.filter((p) => !String(p.website ?? "").trim()).slice(0, 3);
+            const comSite = prospects.filter((p) => Boolean(String(p.website ?? "").trim())).slice(0, 3);
+
+            const partes = [
+              "Resumo diario do QoldCRM para venda de sites (sem primeiro contato frio no WhatsApp, sem envio automatico e sem misturar com contabilidade/secretariado).",
+              "Gere abordagens curtas e consultivas para revisao em Decisoes, separando em dois blocos:",
+            ];
+
+            if (semSite.length > 0) {
+              partes.push(
+                "",
+                "BLOCO 1 - EMPRESAS SEM SITE (gerar DM curta para Instagram focada em presenca profissional fora das redes, aparecer no Google e oferecer uma previa gratuita do site):",
+                ...semSite.map((p, i) => `${i + 1}. ${p.company_name || p.id} (${p.status || "ativo"})`),
+              );
+            }
+
+            if (comSite.length > 0) {
+              partes.push(
+                "",
+                "BLOCO 2 - EMPRESAS COM SITE (gerar abordagem consultiva focada em melhorias estruturais, clareza de servicos e conversao do site atual):",
+                ...comSite.map((p, i) => `${i + 1}. ${p.company_name || p.id} (${p.status || "ativo"}) - ${p.website}`),
+              );
+            }
+
+            const pedido = partes.join("\n").slice(0, 1950);
 
             const pedRes = await fetch(`${CENTRAL_URL}/api/conta/v1/pedidos`, {
               method: "POST",
