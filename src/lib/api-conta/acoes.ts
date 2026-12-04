@@ -17,6 +17,7 @@ import { entregaView, listarEntregas, obterEntrega } from "@/lib/central/entrega
 import { lerMes, listarExecucoes, totaisDoMes } from "@/lib/central/execucoes-painel";
 import { centralLiberada, podeGerarChefes } from "@/lib/central/liberacao";
 import { prisma } from "@/lib/prisma";
+import { rascunhoProspect } from "@/lib/central/rascunho-prospect";
 
 import { escoposDe, type EscopoConta } from "./escopos";
 import { envioAgenteSchema, gravarDoAgente } from "@/lib/redes/visao";
@@ -236,6 +237,20 @@ export const ACOES_CONTA: AcaoConta[] = [
       const t = ticketSchema.safeParse(decodificarTicket(String(a.ticket)));
       if (!t.success) throw new ErroConta(400, "parametros_invalidos", "ticket: inválido.");
       return statusPedido(accountId, t.data);
+    },
+  },
+  {
+    nome: "ler_rascunho_prospect",
+    descricao: "Acompanha um pedido de vendas pelo ticket até a entrega textual aprovada ficar pronta.",
+    escopo: "leitura",
+    metodo: "GET",
+    caminho: "/rascunhos-prospect/{ticket}",
+    entrada: z.object({ ticket: z.string().min(8).max(400) }),
+    async executar({ accountId }, a) {
+      const t = ticketSchema.safeParse(decodificarTicket(String(a.ticket)));
+      if (!t.success || t.data.tipo !== "chefe")
+        throw new ErroConta(400, "parametros_invalidos", "Ticket de pedido inválido.");
+      return rascunhoProspect(accountId, t.data);
     },
   },
   // ------------------------------------------------------------------ agente: redes sem API oficial
